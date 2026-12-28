@@ -1,0 +1,23 @@
+<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Rail booking</title>
+<style>:root{color-scheme:light dark;--a:#8c1d2c}body{font:16px/1.5 system-ui;max-width:44rem;margin:auto;padding:1rem}
+h1{border-bottom:6px double var(--a)}input,button{font:inherit;padding:.4rem;margin:.2rem}button{background:var(--a);color:#fff;border:0;cursor:pointer}
+.t{border:1px dashed var(--a);padding:.6rem;margin:.6rem 0}#msg{position:sticky;top:0;background:Canvas;font-weight:600}</style>
+<h1>Rail booking</h1><p id=msg role=status></p>
+<div><input id=em placeholder=Email type=email><input id=pw placeholder="Password (8+)" type=password><button onclick="auth(1)">Register</button><button onclick="auth()">Log in</button></div>
+<h2>Find a train</h2><input id=src value=Ahmedabad aria-label=From><input id=dst value=Mumbai aria-label=To><input id=dt type=date aria-label=Date><input id=names placeholder="Passenger names, comma separated"><button onclick=search()>Search</button><div id=res></div>
+<h2>My bookings</h2><button onclick=mine()>Refresh</button><div id=my></div>
+<script>
+let tok='';const $=i=>document.getElementById(i),say=t=>$('msg').textContent=t,keys={};
+dt.value=new Date(Date.now()+864e5).toISOString().slice(0,10);
+async function api(p,body,key,method){const r=await fetch('/api/'+p,{method:method||(body?'POST':'GET'),headers:{'Content-Type':'application/json',Authorization:'Bearer '+tok,...(key&&{'Idempotency-Key':key})},body:body&&JSON.stringify(body)});const j=await r.json();if(!r.ok){say(typeof j.detail=='string'?j.detail:'Check your input');throw j}return j}
+// The same action reuses its key until it succeeds, so retries are safe
+async function once(id,p,body){keys[id]??=crypto.randomUUID();try{const r=await api(p,body,keys[id]);delete keys[id];return r}catch(e){if(e.detail==="Payment declined")delete keys[id];throw e}}
+async function auth(reg){const b={email:em.value,password:pw.value};if(reg)await api('register',b);tok=(await api('login',b)).token;say('Logged in');mine()}
+function row(box,text,buttons){const d=document.createElement('div');d.className='t';d.append(text);for(const[l,f]of buttons){const b=document.createElement('button');b.textContent=l;b.onclick=async()=>{b.disabled=true;try{await f()}finally{b.disabled=false}};d.append(b)}box.append(d)}
+async function search(){const d=dt.value,s=src.value,t=dst.value,l=await api(`search?source=${encodeURIComponent(s)}&destination=${encodeURIComponent(t)}&date=${d}`);res.replaceChildren();say(l.length?'':'No trains on this route');
+for(const x of l)row(res,`${x.number} ${x.name}, ${x.departs} to ${x.arrives} `,x.classes.map(c=>[`Hold ${c.cls}: ₹${c.fare}, ${c.available} left`,async()=>{const p=names.value.split(',').map(n=>n.trim()).filter(Boolean);if(!p.length)return say('Enter passenger names');await once([x.id,d,c.cls,s,t,p],'bookings',{train_id:x.id,date:d,cls:c.cls,source:s,destination:t,passengers:p});say('Seats held. Pay below to confirm.');mine()}]))}
+async function mine(){const l=await api('bookings');my.replaceChildren();for(const b of l){const btn=[];
+if(b.status=='HELD')btn.push(['Pay ₹'+b.amount,async()=>{await once(b.ref,`bookings/${b.ref}/pay`,{outcome:'success'});say('Booking confirmed');mine()}]);
+if(['HELD','CONFIRMED'].includes(b.status))btn.push(['Cancel booking',async()=>{await api(`bookings/${b.ref}/cancel`,null,null,'POST');say('Booking cancelled');mine()}]);
+row(my,`${b.ref}: ${b.status}, ${b.src} to ${b.dst}, ${b.date}, ${b.cls} seats ${b.seats.join(', ')}${b.refund?', refund ₹'+b.refund:''} `,btn)}}
+</script>

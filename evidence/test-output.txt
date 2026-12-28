@@ -1,0 +1,19 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.3, pytest-9.2.0, pluggy-1.7.0 -- /usr/bin/python
+rootdir: /home/claude/rail
+plugins: platformdirs-4.13.0, anyio-4.16.0
+collecting ... collected 7 items
+
+tests/test_system.py::test_concurrent_same_seat 
+100 concurrent attempts on one seat: 201=1 409=99
+PASSED
+tests/test_system.py::test_segments_share_seat_only_without_overlap PASSED
+tests/test_system.py::test_hold_expiry PASSED
+tests/test_system.py::test_duplicate_hold_and_confirm 
+20 concurrent confirmations: 1 payment row
+PASSED
+tests/test_system.py::test_failure_timeout_and_interrupted_write PASSED
+tests/test_system.py::test_cancellation_releases_inventory_once PASSED
+tests/test_system.py::test_authorization PASSED
+
+============================== 7 passed in 7.24s ===============================
