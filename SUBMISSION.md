@@ -1,7 +1,7 @@
 % RailYatra: submission document
 
 # 1. Working application
-FastAPI backend, SQLite database and a web UI with light and dark themes. Live link: *add after hosting*.
+FastAPI backend, SQLite database and a web UI with light and dark themes. Live link: *https://rail-reservation.onrender.com/*.
 
 | Core requirement | How it is met |
 |---|---|
