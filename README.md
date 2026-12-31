@@ -1,12 +1,8 @@
-# Rail reservation platform
-FastAPI, SQLite (WAL) and a single-page UI. Needs Python 3.10+.
+# RailYatra
+See SUBMISSION.md for setup, architecture, API and evidence.
 
-## Setup
-    pip install -r requirements.txt
-    ADMIN_PASSWORD='choose-one' uvicorn app.main:app --workers 4
-Open http://127.0.0.1:8000. API docs (Swagger) are at /docs. Admin email: admin@rail.test.
-Settings: DB_PATH (rail.db), HOLD_SECONDS (300). On Windows PowerShell set `$env:ADMIN_PASSWORD` first.
+## Change the design
+Edit or replace static/theme.css (colours, layout) and static/hero.svg (artwork). Structure is in static/index.html, behaviour in static/app.js. Keep the element ids.
 
-## Tests
-    python -m pytest -v -s
-See docs/ARCHITECTURE.md and docs/API.md. A recorded run is in evidence/test-output.txt.
+## Host on Render
+New > Blueprint, pick this repository, enter ADMIN_PASSWORD. The free plan loses data on restart.

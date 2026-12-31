@@ -10,7 +10,8 @@ DAY = str(date.today() + timedelta(days=5))
 def srv(tmp_path_factory):
     path = str(tmp_path_factory.mktemp("d") / "t.db")
     s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
-    env = {**os.environ, "DB_PATH": path, "HOLD_SECONDS": "3", "ADMIN_PASSWORD": "admin-pass-123"}
+    env = {**os.environ, "DB_PATH": path, "HOLD_SECONDS": "3", "ADMIN_PASSWORD": "admin-pass-123",
+           "RATE_LIMIT": "1000", "LOGIN_LIMIT": "5", "MAX_ACTIVE": "3"}
     subprocess.run([sys.executable, "-c", "from app import db; db.init()"], env=env, check=True)
     p = subprocess.Popen([sys.executable, "-m", "uvicorn", "app.main:app", "--port", str(port), "--workers", "4", "--log-level", "warning"], env=env)
     c = httpx.Client(base_url=f"http://127.0.0.1:{port}/api/", timeout=60)
@@ -103,3 +104,21 @@ def test_authorization(srv):
     assert c.get("admin/bookings", headers=a).status_code == 403
     adm = login(c, "admin@rail.test", "admin-pass-123")
     assert c.get("admin/bookings", headers=adm).status_code == 200
+
+def test_waitlist_auto_confirms_and_refunds(srv):
+    c, _ = srv; a, b = login(c), login(c); day = str(date.today() + timedelta(days=9))
+    full = [c.post("bookings", json=body("2A", range(s, s+6), day), headers=k(a)).json()["ref"] for s in (1, 7)]
+    for r in full: c.post(f"bookings/{r}/pay", json={}, headers=k(a))
+    w = c.post("bookings", json={**body("2A", (1,), day), "seats": None, "waitlist": True}, headers=k(b)).json()
+    assert w["status"] == "WAITLISTED"
+    assert c.post(f"bookings/{w['ref']}/pay", json={}, headers=k(b)).json()["status"] == "WAITLISTED"
+    assert c.post(f"bookings/{full[0]}/cancel", headers=a).json()["refund"] == 8640
+    got = c.get("bookings", headers=b).json()[0]
+    assert got["status"] == "CONFIRMED" and len(got["seats"]) == 1
+
+def test_booking_limit_and_rate_limit(srv):
+    c, _ = srv; h = login(c); day = str(date.today() + timedelta(days=11))
+    codes = [c.post("bookings", json=body("SL", (n,), day), headers=k(h)).status_code for n in range(1, 5)]
+    assert codes == [201, 201, 201, 409]
+    bad = [c.post("login", json={"email": "x@t.in", "password": "wrong-pass"}).status_code for _ in range(7)]
+    assert bad == [401]*5 + [429]*2

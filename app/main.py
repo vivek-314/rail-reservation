@@ -1,14 +1,29 @@
 import json, os, secrets, sqlite3, time, hashlib
 from datetime import date, timedelta
 from typing import Literal
-from fastapi import FastAPI, Depends, Header, HTTPException as Err
+from fastapi import FastAPI, Request, Depends, Header, HTTPException as Err
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
+from fastapi.staticfiles import StaticFiles
 from . import db
+from .db import free_seats
 
 HOLD = int(os.getenv("HOLD_SECONDS", "300"))
+MAX_ACTIVE = int(os.getenv("MAX_ACTIVE", "3"))
+RATE = int(os.getenv("RATE_LIMIT", "60"))
+LOGIN_RATE = int(os.getenv("LOGIN_LIMIT", "8"))
 db.init()
 app = FastAPI(title="Rail Reservation API")
+STATIC = os.path.join(os.path.dirname(__file__), "..", "static")
+app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+def limit(key, per_minute):
+    """Stored in the database so the limit holds across worker processes."""
+    with db.tx() as c:
+        c.execute("DELETE FROM hits WHERE ts<?", (time.time()-60,))
+        n = c.execute("SELECT COUNT(*) FROM hits WHERE k=?", (key,)).fetchone()[0]
+        if n < per_minute: c.execute("INSERT INTO hits VALUES(?,?)", (key, time.time()))
+    if n >= per_minute: raise Err(429, "Too many requests. Wait a minute.", {"Retry-After": "60"})
 
 @app.exception_handler(sqlite3.Error)
 def db_error(request, exc):
@@ -25,6 +40,7 @@ class Hold(BaseModel):
     destination: str
     passengers: list[str] = Field(min_length=1, max_length=6)
     seats: list[int] | None = None
+    waitlist: bool = False
 class Pay(BaseModel):
     outcome: Literal["success", "fail", "timeout"] = "success"
 class Train(BaseModel):
@@ -45,7 +61,8 @@ def admin(u=Depends(user)):
     return u
 
 @app.post("/api/register", status_code=201)
-def register(b: Creds):
+def register(b: Creds, request: Request):
+    limit(f"reg:{request.client.host}", RATE)
     try:
         with db.tx() as c:
             c.execute("INSERT INTO users(email,pw) VALUES(?,?)", (b.email.lower(), db.hash_pw(b.password)))
@@ -55,6 +72,7 @@ def register(b: Creds):
 
 @app.post("/api/login")
 def login(b: Creds):
+    limit("login:" + b.email.lower(), LOGIN_RATE)
     token = secrets.token_urlsafe(32)
     with db.tx() as c:
         u = c.execute("SELECT * FROM users WHERE email=?", (b.email.lower(),)).fetchone()
@@ -68,14 +86,14 @@ def segment(c, train, src, dst):
     a, z = s.get(src.lower()), s.get(dst.lower())
     return (a, z) if a and z and a["seq"] < z["seq"] else None
 
-def free_seats(c, train, day, cls, total, a, z):
-    used = {r[0] for r in c.execute("SELECT seat FROM claims WHERE train_id=? AND date=? AND cls=? AND seg>=? AND seg<?",
-                                    (train, day, cls, a, z))}
-    return [n for n in range(1, total+1) if n not in used]
-
 def check_date(d):
     if not date.today() <= d <= date.today() + timedelta(days=120):
         raise Err(422, "Date must be within the next 120 days")
+
+@app.get("/api/stations")
+def stations():
+    with db.tx() as c:
+        return [r[0] for r in c.execute("SELECT DISTINCT station FROM stops ORDER BY 1")]
 
 @app.get("/api/search")
 def search(source: str, destination: str, date: date):
@@ -93,7 +111,7 @@ def search(source: str, destination: str, date: date):
     return out
 
 def view(r):
-    d = {k: r[k] for k in ("ref","train_id","date","cls","src","dst","status","amount","refund","expires_at")}
+    d = {k: r[k] for k in ("ref","train_id","date","cls","src","dst","status","amount","refund","expires_at","paid")}
     return {**d, "seats": json.loads(r["seats"]), "passengers": json.loads(r["passengers"])}
 
 def own(c, ref, u):
@@ -106,6 +124,7 @@ Key = Header(..., alias="Idempotency-Key", min_length=8, max_length=100)
 
 @app.post("/api/bookings", status_code=201)
 def hold(b: Hold, u=Depends(user), key: str = Key):
+    limit(f"book:{u['id']}", RATE)
     check_date(b.date)
     req = b.model_dump_json()
     with db.tx() as c:
@@ -113,37 +132,44 @@ def hold(b: Hold, u=Depends(user), key: str = Key):
         if old:
             if old["request"] != req: raise Err(422, "Idempotency-Key reused with a different request")
             return view(old)
+        active = c.execute("SELECT COUNT(*) FROM bookings WHERE user_id=? AND date>=? AND status IN('HELD','CONFIRMED','WAITLISTED')",
+                           (u["id"], str(date.today()))).fetchone()[0]
+        if active >= MAX_ACTIVE: raise Err(409, f"Limit of {MAX_ACTIVE} active bookings reached")
         seg = segment(c, b.train_id, b.source, b.destination)
         k = c.execute("SELECT * FROM coaches WHERE train_id=? AND cls=?", (b.train_id, b.cls)).fetchone()
         if not seg or not k: raise Err(404, "No such train, class or route")
         a, z, n = seg[0], seg[1], len(b.passengers)
         free = free_seats(c, b.train_id, str(b.date), b.cls, k["seats"], a["seq"], z["seq"])
         seats = b.seats if b.seats is not None else free[:n]
-        if len(seats) != n or len(set(seats)) != n or not set(seats) <= set(free):
+        status = "HELD"
+        if b.waitlist and b.seats is None and len(free) < n and n <= k["seats"]:
+            status, seats = "WAITLISTED", []
+        elif len(seats) != n or len(set(seats)) != n or not set(seats) <= set(free):
             raise Err(409, "Requested seats are not available")
         ref = "PNR" + secrets.token_hex(5).upper()
-        bid = c.execute("INSERT INTO bookings(ref,user_id,train_id,date,cls,src,dst,passengers,seats,amount,status,expires_at,idem_key,request)"
-                        " VALUES(?,?,?,?,?,?,?,?,?,?,'HELD',?,?,?)",
+        bid = c.execute("INSERT INTO bookings(ref,user_id,train_id,date,cls,src,dst,passengers,seats,amount,status,expires_at,idem_key,request,a,z)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (ref, u["id"], b.train_id, str(b.date), b.cls, a["station"], z["station"], json.dumps(b.passengers),
-                         json.dumps(seats), k["fare"]*n, time.time()+HOLD, key, req)).lastrowid
-        c.executemany("INSERT INTO claims VALUES(?,?,?,?,?,?)",
-                      [(b.train_id, str(b.date), b.cls, s, g, bid) for s in seats for g in range(a["seq"], z["seq"])])
+                         json.dumps(seats), k["fare"]*n, status, time.time()+HOLD, key, req, a["seq"], z["seq"])).lastrowid
+        db.claim(c, bid, b.train_id, str(b.date), b.cls, seats, a["seq"], z["seq"])
         return view(own(c, ref, u))
 
 @app.post("/api/bookings/{ref}/pay")
 def pay(ref: str, b: Pay, u=Depends(user), key: str = Key):
+    limit(f"pay:{u['id']}", RATE)
     with db.tx() as c:
         r = own(c, ref, u)
         prior = c.execute("SELECT outcome FROM payments WHERE booking_id=? AND idem_key=?", (r["id"], key)).fetchone()
         if prior:
             if prior["outcome"] == "fail": raise Err(402, "Payment declined")
             return view(r)  # replay: current state, never a second charge
-        if r["status"] == "CONFIRMED": return view(r)
-        if r["status"] != "HELD": raise Err(409, f"Booking is {r['status']}")
+        if r["status"] == "CONFIRMED" or r["paid"]: return view(r)
+        if r["status"] not in ("HELD", "WAITLISTED"): raise Err(409, f"Booking is {r['status']}")
         if b.outcome == "timeout": raise Err(504, "Payment gateway timed out; retry with the same key")
         c.execute("INSERT INTO payments(booking_id,idem_key,outcome) VALUES(?,?,?)", (r["id"], key, b.outcome))
         if b.outcome == "success":
-            c.execute("UPDATE bookings SET status='CONFIRMED' WHERE id=?", (r["id"],))
+            c.execute("UPDATE bookings SET paid=1, status=CASE status WHEN 'HELD' THEN 'CONFIRMED' ELSE status END WHERE id=?", (r["id"],))
+            db.promote(c)
         result = view(own(c, ref, u))
     if b.outcome == "fail": raise Err(402, "Payment declined")  # raised after commit so it is recorded
     return result
@@ -155,9 +181,11 @@ def cancel(ref: str, u=Depends(user)):
         if r["status"] == "CANCELLED": return view(r)
         if r["status"] == "EXPIRED": raise Err(409, "Hold already expired")
         if r["date"] < str(date.today()): raise Err(409, "Journey date has passed")
-        refund = int(r["amount"]*0.9) if r["status"] == "CONFIRMED" else 0
+        days = (date.fromisoformat(r["date"]) - date.today()).days
+        share = 0 if not r["paid"] else 100 if r["status"] == "WAITLISTED" else 90 if days >= 2 else 50
         c.execute("DELETE FROM claims WHERE booking_id=?", (r["id"],))
-        c.execute("UPDATE bookings SET status='CANCELLED', refund=? WHERE id=?", (refund, r["id"]))
+        c.execute("UPDATE bookings SET status='CANCELLED' WHERE id=?", (r["id"],))
+        if share: db.refund(c, r["id"], r["amount"]*share//100)
         return view(own(c, ref, u))
 
 @app.get("/api/bookings")
@@ -184,4 +212,4 @@ def add_train(b: Train, u=Depends(admin)):
 
 @app.get("/")
 def home():
-    return FileResponse(os.path.join(os.path.dirname(__file__), "..", "static", "index.html"))
+    return FileResponse(os.path.join(STATIC, "index.html"))
